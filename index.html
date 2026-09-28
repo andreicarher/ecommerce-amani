@@ -199,7 +199,7 @@
   .funnel-label{ width:118px; font-size:12.5px; color:var(--blue); font-weight:600; flex-shrink:0; }
   .funnel-bar-bg{ flex:1; background:var(--cream-dim); border-radius:8px; height:26px; position:relative; overflow:hidden;}
   .funnel-bar{ height:100%; border-radius:8px; transition:width .5s ease; }
-  .funnel-bar-value{ position:absolute; left:10px; top:0; height:100%; display:flex; align-items:center; font-size:12px; font-weight:700; color:var(--dark-green); font-family:var(--font-body); white-space:nowrap; }
+  .funnel-value{ width:64px; text-align:right; font-size:13px; font-weight:700; color:var(--dark-green); font-family:var(--font-body); white-space:nowrap; flex-shrink:0; }
   .funnel-pct{ width:52px; text-align:right; font-size:12px; color:var(--blue); font-weight:600; flex-shrink:0; }
 
   /* ---------- TABLE ---------- */
@@ -1779,7 +1779,8 @@ function renderFunnel(){
     row.className = 'funnel-row';
     row.innerHTML = `
       <div class="funnel-label">${s.label}</div>
-      <div class="funnel-bar-bg"><div class="funnel-bar" style="width:${width}%; background:${s.color};"></div><span class="funnel-bar-value">${fmtVal(s.val,'int')}</span></div>
+      <div class="funnel-bar-bg"><div class="funnel-bar" style="width:${width}%; background:${s.color};"></div></div>
+      <div class="funnel-value">${fmtVal(s.val,'int')}</div>
       <div class="funnel-pct">${pct.toFixed(1)}%</div>`;
     box.appendChild(row);
   });
@@ -2986,7 +2987,8 @@ function renderCheckoutFunnel(){
     row.className = 'funnel-row';
     row.innerHTML = `
       <div class="funnel-label">${s.label}</div>
-      <div class="funnel-bar-bg"><div class="funnel-bar" style="width:${width}%; background:${s.color};"></div><span class="funnel-bar-value">${fmtVal(s.val,'int')}</span></div>
+      <div class="funnel-bar-bg"><div class="funnel-bar" style="width:${width}%; background:${s.color};"></div></div>
+      <div class="funnel-value">${fmtVal(s.val,'int')}</div>
       <div class="funnel-pct">${pctDeSesiones.toFixed(2)}%${pctDelPaso!==null ? ` <span style="opacity:.6; font-size:11px;">(${pctDelPaso.toFixed(1)}% del paso anterior)</span>` : ''}</div>`;
     box.appendChild(row);
   });
@@ -3116,6 +3118,23 @@ function fmtAud(v, fmt){
 // Genera las etiquetas de leyenda de una gráfica de dona incluyendo el %
 // que representa cada rebanada del total — para que el % atribuible se vea
 // directo en la gráfica, no solo al pasar el mouse.
+// Agrupa una lista de {label, value} en el top-N con más valor + un bucket
+// "Otros" con el resto sumado. Primero deduplica por label (si el dato trae
+// la misma categoría repartida en más de una fila — como pasaba con
+// Dispositivo/Plataforma — las suma en una sola antes de rankear).
+function topNPlusOtros(items, n=3, otrosLabel='Otros'){
+  const merged = new Map();
+  items.forEach(({label, value})=>{
+    merged.set(label, (merged.get(label)||0) + (Number(value)||0));
+  });
+  const sorted = [...merged.entries()].sort((a,b)=>b[1]-a[1]);
+  const top = sorted.slice(0, n);
+  const restoSum = sorted.slice(n).reduce((a,[,v])=>a+v, 0);
+  const result = top.map(([label,value])=>({label, value}));
+  if(restoSum > 0) result.push({ label: otrosLabel, value: restoSum });
+  return result;
+}
+
 function legendLabelsWithPct(chart){
   const data = chart.data.datasets[0].data;
   const bg = chart.data.datasets[0].backgroundColor;
@@ -3226,13 +3245,14 @@ function renderRegionChart(){
 
 
 function renderDeviceChart(){
-  const d = AUDIENCIAS_DATA.device;
+  const grouped = topNPlusOtros(AUDIENCIAS_DATA.device.map(x=>({label:x.device, value:x.spend})), 3);
   const ctx = document.getElementById('deviceChart').getContext('2d');
   if(deviceChartInst) deviceChartInst.destroy();
-  const total = d.reduce((a,x)=>a+x.spend,0);
+  const total = grouped.reduce((a,x)=>a+x.value,0);
+  const colors = ['#566471','#B67C4D','#6FA967','#A8A29A'];
   deviceChartInst = new Chart(ctx, {
     type:'doughnut',
-    data:{ labels:d.map(x=>x.device), datasets:[{ data:d.map(x=>x.spend), backgroundColor:['#566471','#B67C4D','#6FA967'] }] },
+    data:{ labels:grouped.map(x=>x.label), datasets:[{ data:grouped.map(x=>x.value), backgroundColor:colors.slice(0,grouped.length) }] },
     options:{
       responsive:true, maintainAspectRatio:false,
       plugins:{
@@ -3244,13 +3264,14 @@ function renderDeviceChart(){
 }
 
 function renderPlatformChart(){
-  const d = AUDIENCIAS_DATA.platform;
+  const grouped = topNPlusOtros(AUDIENCIAS_DATA.platform.map(x=>({label:x.platform, value:x.spend})), 3);
   const ctx = document.getElementById('platformChart').getContext('2d');
   if(platformChartInst) platformChartInst.destroy();
-  const total = d.reduce((a,x)=>a+x.spend,0);
+  const total = grouped.reduce((a,x)=>a+x.value,0);
+  const colors = ['#3E4831','#B67C4D','#6FA967','#A8A29A'];
   platformChartInst = new Chart(ctx, {
     type:'doughnut',
-    data:{ labels:d.map(x=>x.platform), datasets:[{ data:d.map(x=>x.spend), backgroundColor:['#3E4831','#B67C4D'] }] },
+    data:{ labels:grouped.map(x=>x.label), datasets:[{ data:grouped.map(x=>x.value), backgroundColor:colors.slice(0,grouped.length) }] },
     options:{
       responsive:true, maintainAspectRatio:false,
       plugins:{
@@ -3583,7 +3604,8 @@ function renderGenericFunnel(containerId, steps){
     row.className = 'funnel-row';
     row.innerHTML = `
       <div class="funnel-label">${s.label}</div>
-      <div class="funnel-bar-bg"><div class="funnel-bar" style="width:${width}%; background:${s.color};"></div><span class="funnel-bar-value">${fmtVal(s.val,'int')}</span></div>
+      <div class="funnel-bar-bg"><div class="funnel-bar" style="width:${width}%; background:${s.color};"></div></div>
+      <div class="funnel-value">${fmtVal(s.val,'int')}</div>
       <div class="funnel-pct">${pctDelTotal.toFixed(2)}%${pctDelPaso!==null ? ` <span style="opacity:.6; font-size:11px;">(${pctDelPaso.toFixed(1)}% del paso anterior)</span>` : ''}</div>`;
     box.appendChild(row);
   });
