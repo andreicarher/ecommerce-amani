@@ -2622,23 +2622,38 @@ async function fetchShopifyDailyRaw(since, until){
 const MES_CORTO_JS = ['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
 function buildLiveDailyRows(metaDaily, shopifyDaily, googleAdsDaily){
   const byDate = new Map();
+  // OJO — bug real que encontramos en producción: antes esto usaba
+  // byDate.set(...) directo, que SOBREESCRIBE en vez de sumar. Mientras
+  // Meta solo tenía una cuenta, cada fecha traía una sola fila y no importaba.
+  // Al conectar una segunda cuenta de Meta, algunos días traen DOS filas
+  // (una por cuenta) — con el código viejo, la segunda pisaba a la primera y
+  // se perdía en silencio el gasto de una de las dos cuentas ese día. Ahora
+  // acumulamos explícitamente en vez de sobreescribir.
   metaDaily.forEach(m=>{
-    byDate.set(m.date, {
-      date: m.date, inv_pauta_meta: m.spend, inv_pauta_google: 0, roas_prom: m.roas, visitas_web: m.lpv,
-      add_to_carts: m.atc, checkouts: m.checkout,
-      ventas_plataformas_unidades: m.purchases, ventas_totales_plataformas: m.purchase_value,
-    });
+    if(!byDate.has(m.date)){
+      byDate.set(m.date, { date: m.date, inv_pauta_meta:0, inv_pauta_google:0, roas_prom_sum:0, roas_prom_n:0, visitas_web:0, add_to_carts:0, checkouts:0, ventas_plataformas_unidades:0, ventas_totales_plataformas:0 });
+    }
+    const d = byDate.get(m.date);
+    d.inv_pauta_meta += m.spend || 0;
+    d.visitas_web += m.lpv || 0;
+    d.add_to_carts += m.atc || 0;
+    d.checkouts += m.checkout || 0;
+    d.ventas_plataformas_unidades += m.purchases || 0;
+    d.ventas_totales_plataformas += m.purchase_value || 0;
+    // ROAS no se puede sumar directo entre cuentas — promediamos las que
+    // sí traigan un valor real ese día (ignora null/undefined).
+    if(m.roas !== null && m.roas !== undefined){ d.roas_prom_sum += m.roas; d.roas_prom_n += 1; }
   });
   (googleAdsDaily || []).forEach(g=>{
     if(!byDate.has(g.date)){
-      byDate.set(g.date, { date: g.date, inv_pauta_meta:0, inv_pauta_google:0, roas_prom:null, visitas_web:0, add_to_carts:0, checkouts:0, ventas_plataformas_unidades:0, ventas_totales_plataformas:0 });
+      byDate.set(g.date, { date: g.date, inv_pauta_meta:0, inv_pauta_google:0, roas_prom_sum:0, roas_prom_n:0, visitas_web:0, add_to_carts:0, checkouts:0, ventas_plataformas_unidades:0, ventas_totales_plataformas:0 });
     }
     const d = byDate.get(g.date);
     d.inv_pauta_google = (d.inv_pauta_google || 0) + g.cost;
   });
   shopifyDaily.forEach(s=>{
     if(!byDate.has(s.date)){
-      byDate.set(s.date, { date: s.date, inv_pauta_meta:0, inv_pauta_google:0, roas_prom:null, visitas_web:0, add_to_carts:0, checkouts:0, ventas_plataformas_unidades:0, ventas_totales_plataformas:0 });
+      byDate.set(s.date, { date: s.date, inv_pauta_meta:0, inv_pauta_google:0, roas_prom_sum:0, roas_prom_n:0, visitas_web:0, add_to_carts:0, checkouts:0, ventas_plataformas_unidades:0, ventas_totales_plataformas:0 });
     }
     const d = byDate.get(s.date);
     d.ventas_totales_shopify = s.ventas_totales_shopify;
@@ -2650,10 +2665,11 @@ function buildLiveDailyRows(metaDaily, shopifyDaily, googleAdsDaily){
   return [...byDate.values()].map(d=>{
     const dt = new Date(d.date+'T00:00:00');
     const mesNum = dt.getMonth()+1;
-    // Inversión Pauta = Meta + Google Ads combinados. Se guardan también por
-    // separado (inv_pauta_meta / inv_pauta_google) por si algún día se quiere
-    // desglosar por canal en vez de solo el total blended.
+    // Inversión Pauta = Meta (ambas cuentas) + Google Ads combinados. Se
+    // guardan también por separado (inv_pauta_meta / inv_pauta_google) por
+    // si algún día se quiere desglosar por canal en vez de solo el total.
     d.inv_pauta = (d.inv_pauta_meta || 0) + (d.inv_pauta_google || 0);
+    d.roas_prom = d.roas_prom_n>0 ? d.roas_prom_sum/d.roas_prom_n : null;
     return {
       ...d,
       mes_num: mesNum, mes: MESES_NUM_NAME_JS[mesNum],
