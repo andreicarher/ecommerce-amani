@@ -4,7 +4,17 @@
 // API de Meta usando el token guardado como variable de entorno. El token nunca
 // se expone al cliente.
 
-const AD_ACCOUNT_ID = '1031679542630974';
+// Cuentas publicitarias a consultar — la principal y, si está configurada,
+// la cuenta secundaria (ej. una cuenta aparte para productos restringidos,
+// para no arriesgar que Meta bloquee la cuenta principal). Todo lo que
+// llega de ambas cuentas se combina en una sola respuesta — el resto del
+// dashboard ya suma genéricamente sobre las filas que recibe, así que no
+// hace falta tocar nada del lado del cliente para que la inversión de
+// ambas cuentas se sume junta.
+const AD_ACCOUNT_IDS = [
+  '1031679542630974', // cuenta principal
+  ...(process.env.META_ACCOUNT_ID_2 ? [process.env.META_ACCOUNT_ID_2] : []),
+];
 const GRAPH_VERSION = 'v26.0';
 
 // Lista blanca de breakdowns permitidos, para no dejar pasar cualquier cosa al query.
@@ -43,44 +53,57 @@ module.exports = async (req, res) => {
     ? `ad_id,ad_name,adset_name,campaign_name,${baseFields}`
     : baseFields;
 
-  const url = new URL(`https://graph.facebook.com/${GRAPH_VERSION}/act_${AD_ACCOUNT_ID}/insights`);
-  url.searchParams.set('fields', fields);
+  function buildUrl(accountId){
+    const u = new URL(`https://graph.facebook.com/${GRAPH_VERSION}/act_${accountId}/insights`);
+    u.searchParams.set('fields', fields);
+    if (timeRangeParam) {
+      u.searchParams.set('time_range', timeRangeParam2);
+    } else {
+      u.searchParams.set('date_preset', datePreset);
+    }
+    u.searchParams.set('level', level);
+    u.searchParams.set('limit', '500');
+    if (breakdowns.length) u.searchParams.set('breakdowns', breakdowns.join(','));
+    if (timeIncrement) u.searchParams.set('time_increment', timeIncrement);
+    u.searchParams.set('access_token', TOKEN);
+    return u.toString();
+  }
+
+  let timeRangeParam2 = null;
   if (timeRangeParam) {
     try {
       const tr = JSON.parse(timeRangeParam);
       if (!tr.since || !tr.until) throw new Error('time_range necesita since y until');
-      url.searchParams.set('time_range', JSON.stringify(tr));
+      timeRangeParam2 = JSON.stringify(tr);
     } catch (e) {
       res.status(400).json({ error: 'time_range inválido: ' + e.message });
       return;
     }
-  } else {
-    url.searchParams.set('date_preset', datePreset);
   }
-  url.searchParams.set('level', level);
-  url.searchParams.set('limit', '500');
-  if (breakdowns.length) url.searchParams.set('breakdowns', breakdowns.join(','));
-  if (timeIncrement) url.searchParams.set('time_increment', timeIncrement);
-  url.searchParams.set('access_token', TOKEN);
 
   try {
     // Meta pagina las respuestas grandes (por ejemplo, muchos anuncios x muchos
     // días). Antes nunca hacía falta seguir la paginación porque solo pedíamos
     // agregados de cuenta o desgloses chicos (edad, género, etc.) — a nivel
     // anuncio con granularidad diaria sí puede haber cientos de filas.
+    // Recorremos cada cuenta configurada y concatenamos todo en una sola lista.
     let allData = [];
-    let nextUrl = url.toString();
-    let pages = 0;
-    while (nextUrl && pages < 30) {
-      const metaRes = await fetch(nextUrl);
-      const data = await metaRes.json();
-      if (data.error) {
-        res.status(400).json({ error: data.error.message, code: data.error.code, type: data.error.type });
-        return;
+    for (const accountId of AD_ACCOUNT_IDS) {
+      let nextUrl = buildUrl(accountId);
+      let pages = 0;
+      while (nextUrl && pages < 30) {
+        const metaRes = await fetch(nextUrl);
+        const data = await metaRes.json();
+        if (data.error) {
+          res.status(400).json({ error: `Cuenta act_${accountId}: ` + data.error.message, code: data.error.code, type: data.error.type });
+          return;
+        }
+        // Etiquetamos de qué cuenta vino cada fila — útil para depurar sin
+        // que afecte a los cálculos existentes (que no usan este campo).
+        allData = allData.concat((data.data || []).map((row) => ({ ...row, account_id: accountId })));
+        nextUrl = data.paging && data.paging.next ? data.paging.next : null;
+        pages++;
       }
-      allData = allData.concat(data.data || []);
-      nextUrl = data.paging && data.paging.next ? data.paging.next : null;
-      pages++;
     }
 
     // Cachea la respuesta 1 hora en el CDN de Vercel para no golpear la API de
