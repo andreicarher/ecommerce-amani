@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Amani — Growth Dashboard by Rockin</title>
+<title>Amani — Growth Dashboard</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Libre+Caslon+Text:ital,wght@0,400;0,700;1,400&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -2453,6 +2453,20 @@ function adImgError(img){
     : 'Sin imagen';
 }
 
+function getVisibleAdRows(){
+  let rows = getTopAdsForPeriod(adsRange);
+  if(adsObjFilter !== 'Todos') rows = rows.filter(a=>a.objetivo===adsObjFilter);
+  rows.sort((a,b)=>{
+    const av = a[adsSortKey]===null||a[adsSortKey]===undefined ? -Infinity : a[adsSortKey];
+    const bv = b[adsSortKey]===null||b[adsSortKey]===undefined ? -Infinity : b[adsSortKey];
+    return bv - av;
+  });
+  return rows.slice(0, adsTopN);
+}
+
+let _adsSkipFetch = false;
+function renderAdsGridNoFetch(){ _adsSkipFetch = true; try{ renderAdsGrid(); } finally { _adsSkipFetch = false; } }
+
 function renderAdsGrid(){
   let rows = getTopAdsForPeriod(adsRange);
   if(adsObjFilter !== 'Todos') rows = rows.filter(a=>a.objetivo===adsObjFilter);
@@ -2462,7 +2476,7 @@ function renderAdsGrid(){
     return bv - av;
   });
   const total = rows.length;
-  rows = rows.slice(0, adsTopN);
+  rows = rows.slice(0, adsTopN).map(applyAdImageCache);
 
   document.getElementById('adsCount').textContent = `Mostrando ${rows.length} de ${total} anuncios`;
 
@@ -2503,6 +2517,7 @@ function renderAdsGrid(){
       </div>`;
     grid.appendChild(card);
   });
+  if(!_adsSkipFetch) ensureAdImages(rows);   // pide a Meta las imágenes de los anuncios visibles que aún no tienen
 }
 
 /* ---------- LIVE FETCH: imágenes frescas de creativos vía /api/meta-creatives ---------- */
@@ -2513,47 +2528,69 @@ function setAdsImgSyncUI(state, label){
   el.innerHTML = dot + label;
 }
 
-async function fetchFreshCreatives(adIds){
-  if(!adIds.length) return {};
-  const res = await fetch(`/api/meta-creatives?ad_ids=${adIds.join(',')}`);
+/* El Sheet solo trae el NOMBRE del anuncio (no su ad_id), así que las imágenes se piden por nombre.
+   Caché en memoria por nombre: las URLs de fbcdn caducan, por eso no se guarda nada en disco. */
+window.AD_IMAGE_CACHE = window.AD_IMAGE_CACHE || {};
+const AD_IMAGE_REQUESTED = new Set();
+
+function applyAdImageCache(ad){
+  const c = window.AD_IMAGE_CACHE[ad.ad_name];
+  return c ? { ...ad, image_url: c.imageUrl, thumbnail_url: c.thumbnailUrl || c.imageUrl || ad.thumbnail_url, meta_ad_id: c.adId || ad.meta_ad_id, image_source: c.imageSource } : ad;
+}
+
+async function fetchFreshCreatives(ads){
+  const names = ads.map(a=>a.ad_name);
+  const res = await fetch(`/api/meta-creatives?ad_names=${encodeURIComponent(names.join('|'))}`);
   const json = await res.json().catch(()=>({}));
   if(!res.ok || json.error) throw new Error(json.error || ('HTTP ' + res.status));
   return json;
 }
 
-async function refreshAdImages(){
+async function ensureAdImages(rows, force){
+  const missing = rows.filter(a => force || !AD_IMAGE_REQUESTED.has(a.ad_name));
+  if(!missing.length) return;
+  missing.forEach(a=>AD_IMAGE_REQUESTED.add(a.ad_name));
   setAdsImgSyncUI('', 'Imágenes — conectando con Meta…');
-  const adIds = AMANI_DATA.top_ads.filter(a=>a.meta_ad_id).map(a=>a.meta_ad_id);
   try{
-    const fresh = await fetchFreshCreatives(adIds);
-    const found = fresh.ads || {};
-    let updated = 0;
-    AMANI_DATA.top_ads.forEach(ad=>{
-      const r = ad.meta_ad_id && found[ad.meta_ad_id];
-      if(r && (r.imageUrl || r.thumbnailUrl)){
-        ad.image_url = r.imageUrl || null;
-        ad.thumbnail_url = r.thumbnailUrl || r.imageUrl;
-        ad.image_source = r.imageSource;
-        updated++;
-      }
-    });
-    window.AMANI_IMAGE_DEBUG = fresh.imageDebug;   // inspeccionable desde la consola del navegador
+    let found = 0, total = 0, last = null;
+    for(let i=0; i<missing.length; i+=40){            // la API acepta máx. 50 por llamada
+      const chunk = missing.slice(i, i+40);
+      const fresh = await fetchFreshCreatives(chunk);
+      last = fresh.imageDebug;
+      chunk.forEach(a=>{
+        total++;
+        const id = fresh.idsByName && fresh.idsByName[a.ad_name];
+        const r = id && fresh.ads && fresh.ads[id];
+        if(r && (r.imageUrl || r.thumbnailUrl)){
+          window.AD_IMAGE_CACHE[a.ad_name] = { adId:id, imageUrl:r.imageUrl, thumbnailUrl:r.thumbnailUrl, imageSource:r.imageSource };
+          found++;
+        }
+      });
+    }
+    window.AMANI_IMAGE_DEBUG = last;                  // inspeccionable desde la consola del navegador
     const now = new Date();
     const hh = String(now.getHours()).padStart(2,'0'), mm = String(now.getMinutes()).padStart(2,'0');
-    setAdsImgSyncUI('ok', `Imágenes — actualizadas en vivo desde Meta · ${updated}/${adIds.length} anuncios · ${hh}:${mm}`);
+    const hasErr = last && last.errors && last.errors.length;
+    setAdsImgSyncUI(found ? 'ok' : 'err', `Imágenes — actualizadas en vivo desde Meta · ${found}/${total} anuncios · ${hh}:${mm}` + (hasErr ? ` · ${last.errors[0]}` : ''));
+    if(found) safe(renderAdsGridNoFetch, 'adsGrid');
   } catch(err){
-    console.error('refreshAdImages failed:', err);
+    console.error('ensureAdImages failed:', err);
+    missing.forEach(a=>AD_IMAGE_REQUESTED.delete(a.ad_name));   // permite reintentar
     setAdsImgSyncUI('err', `Imágenes — sin conexión al endpoint en vivo, usando las guardadas (${err.message})`);
   }
-  safe(renderAdsGrid, 'adsGrid');
+}
+
+// Botón "Actualizar imágenes": vuelve a pedir las de los anuncios visibles.
+function refreshAdImages(){
+  const rows = getVisibleAdRows();
+  ensureAdImages(rows, true);
 }
 
 function renderAdsAll(){
   safe(renderPeriodRowAds, 'periodRowAds');
   safe(renderAdsObjFilter, 'adsObjFilter');
   safe(renderAdsSortSelect, 'adsSortSelect');
-  safe(renderAdsGrid, 'adsGrid');
-  refreshAdImages();
+  safe(renderAdsGrid, 'adsGrid');   // renderAdsGrid pide las imágenes que falten
 }
 
 /* ---------- INIT + LIVE SYNC ---------- */
