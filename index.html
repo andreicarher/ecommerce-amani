@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Amani — Growth Dashboard</title>
+<title>Amani — Growth Dashboard by Rockin</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Libre+Caslon+Text:ital,wght@0,400;0,700;1,400&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -302,12 +302,13 @@
     position:relative; width:100%; aspect-ratio:1/1; background:var(--cream-dim);
     display:flex; align-items:center; justify-content:center; overflow:hidden;
   }
-  .ad-card-media img{ width:100%; height:100%; object-fit:cover; display:block; }
+  /* Caja cuadrada fija: overflow hidden + img absolute para que un 4:5 no estire la tarjeta; contain muestra la imagen completa */
+  .ad-card-media img{ position:absolute; inset:0; width:100%; height:100%; object-fit:contain; display:block; }
   .ad-card-media.placeholder{ color:var(--blue); font-size:11px; text-align:center; padding:14px; font-weight:600; }
   .ad-card-body{ padding:14px 14px 16px; display:flex; flex-direction:column; gap:10px; flex:1; }
   .ad-card-name{
-    font-size:12.5px; font-weight:700; color:var(--dark-green); line-height:1.3;
-    overflow:hidden; text-overflow:ellipsis; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
+    font-size:12px; font-weight:600; color:var(--dark-green); line-height:1.375;
+    overflow-wrap:anywhere; /* nombres como RTG_IMG_WEB_BLACKFRIDAY_SALE no tienen espacios: sin truncar */
   }
   .ad-card-obj{ display:flex; align-items:center; gap:5px; font-size:10.5px; color:var(--blue); font-weight:600; text-transform:uppercase; letter-spacing:.03em; }
   .ad-metrics-grid{
@@ -2437,6 +2438,21 @@ function renderAdsSortSelect(){
   document.getElementById('adsTopNSelect').onchange = (e)=>{ adsTopN = parseInt(e.target.value); renderAdsGrid(); };
 }
 
+function escAttr(v){ return String(v==null?'':v).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+// Si falla imageUrl, prueba thumbnailUrl; si también falla, muestra enlace a Ads Manager ("Sin imagen").
+function adImgError(img){
+  const fb = img.dataset.fallback;
+  if(fb && img.src !== fb){ img.dataset.fallback = ''; img.src = fb; return; }
+  const id = img.dataset.adId;
+  const href = id ? `https://adsmanager.facebook.com/adsmanager/manage/ads?act=1031679542630974&selected_ad_ids=${encodeURIComponent(id)}` : '';
+  const box = img.parentElement;
+  box.classList.add('placeholder');
+  box.innerHTML = href
+    ? `<a href="${href}" target="_blank" rel="noopener" style="text-decoration:underline; color:var(--terracotta); font-weight:700;">Sin imagen · Ver anuncio en Ads Manager ↗</a>`
+    : 'Sin imagen';
+}
+
 function renderAdsGrid(){
   let rows = getTopAdsForPeriod(adsRange);
   if(adsObjFilter !== 'Todos') rows = rows.filter(a=>a.objetivo===adsObjFilter);
@@ -2457,8 +2473,10 @@ function renderAdsGrid(){
     card.className = 'ad-card';
     card.style.position = 'relative';
 
-    const mediaHtml = ad.thumbnail_url
-      ? `<div class="ad-card-media"><img src="/api/meta-image?url=${encodeURIComponent(ad.thumbnail_url)}" alt="${ad.ad_name}" loading="lazy" onerror="this.parentElement.outerHTML='<a class=\\'ad-card-media placeholder\\' href=\\'https://adsmanager.facebook.com/adsmanager/manage/ads?act=1031679542630974&selected_ad_ids=${ad.meta_ad_id}\\' target=\\'_blank\\' rel=\\'noopener\\' style=\\'text-decoration:underline; cursor:pointer; color:var(--terracotta); font-weight:700;\\'>Ver anuncio en Ads Manager ↗</a>'"></div>`
+    const mainImg = ad.image_url || ad.thumbnail_url;
+    const fallbackImg = (ad.thumbnail_url && ad.thumbnail_url !== mainImg) ? ad.thumbnail_url : '';
+    const mediaHtml = mainImg
+      ? `<div class="ad-card-media"><img src="${escAttr(mainImg)}" data-fallback="${escAttr(fallbackImg)}" data-ad-id="${escAttr(ad.meta_ad_id||'')}" alt="${escAttr(ad.ad_name)}" referrerpolicy="no-referrer" loading="lazy" onerror="adImgError(this)"></div>`
       : `<div class="ad-card-media placeholder">Creativo ya no disponible en la cuenta de Meta</div>`;
 
     const fatigaBadge = (ad._fatiga && ad._fatiga.isFatigued)
@@ -2508,15 +2526,18 @@ async function refreshAdImages(){
   const adIds = AMANI_DATA.top_ads.filter(a=>a.meta_ad_id).map(a=>a.meta_ad_id);
   try{
     const fresh = await fetchFreshCreatives(adIds);
+    const found = fresh.ads || {};
     let updated = 0;
     AMANI_DATA.top_ads.forEach(ad=>{
-      const entry = ad.meta_ad_id && fresh[ad.meta_ad_id];
-      const creative = entry && entry.creative;
-      if(creative && (creative.thumbnail_url || creative.image_url)){
-        ad.thumbnail_url = creative.thumbnail_url || creative.image_url;
+      const r = ad.meta_ad_id && found[ad.meta_ad_id];
+      if(r && (r.imageUrl || r.thumbnailUrl)){
+        ad.image_url = r.imageUrl || null;
+        ad.thumbnail_url = r.thumbnailUrl || r.imageUrl;
+        ad.image_source = r.imageSource;
         updated++;
       }
     });
+    window.AMANI_IMAGE_DEBUG = fresh.imageDebug;   // inspeccionable desde la consola del navegador
     const now = new Date();
     const hh = String(now.getHours()).padStart(2,'0'), mm = String(now.getMinutes()).padStart(2,'0');
     setAdsImgSyncUI('ok', `Imágenes — actualizadas en vivo desde Meta · ${updated}/${adIds.length} anuncios · ${hh}:${mm}`);
