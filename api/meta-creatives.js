@@ -10,7 +10,10 @@
 // Prioridad: adimages > creative-url > thumbnail-600 > thumbnail-64.
 // Las URLs de fbcdn van firmadas y caducan: no se guardan ni se cachean.
 //
+// Entrada: ?ad_ids=1,2,3  y/o  ?ad_names=Nombre A|Nombre B  (el Sheet del dashboard solo trae
+// nombres, no IDs: los nombres se resuelven a ad_id listando los anuncios de las cuentas).
 // Respuesta: { ads: { [adId]: { imageUrl, thumbnailUrl, imageSource } },
+//              idsByName: { [adName]: adId },
 //              imageDebug: { errors: [...], tally: { fuente: n } } }
 
 const GRAPH_VERSION = 'v26.0';
@@ -40,6 +43,35 @@ async function graph(path, params, token) {
   const json = await res.json().catch(() => ({}));
   if (!res.ok || json.error) throw new Error((json.error && json.error.message) || `HTTP ${res.status}`);
   return json;
+}
+
+async function graphUrl(url) {
+  const res = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(TIMEOUT_MS) });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.error) throw new Error((json.error && json.error.message) || `HTTP ${res.status}`);
+  return json;
+}
+
+// Nombre -> ad_id, listando los anuncios de cada cuenta (incluye pausados y archivados).
+async function resolveNamesToIds(names, token, errors) {
+  const wanted = new Set(names);
+  const idsByName = {};
+  const statuses = JSON.stringify(['ACTIVE','PAUSED','ARCHIVED','CAMPAIGN_PAUSED','ADSET_PAUSED','IN_PROCESS','WITH_ISSUES','PENDING_REVIEW','DISAPPROVED']);
+  for (const acct of AD_ACCOUNT_IDS) {
+    try {
+      let json = await graph(`act_${acct}/ads`, { fields: 'id,name', limit: '500', effective_status: statuses }, token);
+      for (let page = 0; page < 8; page++) {
+        for (const ad of json.data || []) {
+          if (wanted.has(ad.name) && !idsByName[ad.name]) idsByName[ad.name] = ad.id;
+        }
+        if (Object.keys(idsByName).length >= wanted.size) break;
+        const next = json.paging && json.paging.next;
+        if (!next) break;
+        json = await graphUrl(next);
+      }
+    } catch (e) { errors.add(`act_${acct} (buscar por nombre): ${e.message}`); }
+  }
+  return idsByName;
 }
 
 async function mapLimit(items, limit, fn) {
@@ -113,8 +145,7 @@ async function fetchThumb600(creativeId, token, errors) {
   } catch (e) { errors.add(e.message); return null; }
 }
 
-async function resolveAdImages(adIds, token) {
-  const errors = new Set();
+async function resolveAdImages(adIds, token, errors = new Set()) {
   const ads = {};
   const tally = {};
   try {
@@ -158,12 +189,21 @@ module.exports = async (req, res) => {
     res.status(500).json({ error: 'META_ACCESS_TOKEN no está configurado en las variables de entorno de Vercel.' });
     return;
   }
-  const adIds = [...new Set(String(req.query.ad_ids || '').split(',').map((s) => s.trim()).filter(Boolean))];
-  if (!adIds.length) { res.status(400).json({ error: 'Falta el parámetro ad_ids (lista separada por comas).' }); return; }
-  if (adIds.length > 50) { res.status(400).json({ error: 'Máximo 50 ad_ids por llamada.' }); return; }
-  if (!adIds.every((id) => /^\d+$/.test(id))) { res.status(400).json({ error: 'ad_ids debe ser una lista de IDs numéricos.' }); return; }
+  const idsIn = [...new Set(String(req.query.ad_ids || '').split(',').map((x) => x.trim()).filter(Boolean))];
+  const names = [...new Set(String(req.query.ad_names || '').split('|').map((x) => x.trim()).filter(Boolean))];
+  if (!idsIn.length && !names.length) { res.status(400).json({ error: 'Falta ad_ids (separados por coma) o ad_names (separados por |).' }); return; }
+  if (idsIn.length > 50 || names.length > 50) { res.status(400).json({ error: 'Máximo 50 anuncios por llamada.' }); return; }
+  if (!idsIn.every((id) => /^\d+$/.test(id))) { res.status(400).json({ error: 'ad_ids debe ser una lista de IDs numéricos.' }); return; }
 
-  const out = await resolveAdImages(adIds, TOKEN);
+  const errors = new Set();
+  const idsByName = names.length ? await resolveNamesToIds(names, TOKEN, errors) : {};
+  const adIds = [...new Set([...idsIn, ...Object.values(idsByName)])];
+
+  const out = await resolveAdImages(adIds, TOKEN, errors);
+  out.idsByName = idsByName;
+  const unresolved = names.filter((n) => !idsByName[n]);
+  if (unresolved.length) out.imageDebug.unresolvedNames = unresolved;
+  out.imageDebug.errors = [...errors];
   // Las URLs de fbcdn caducan: respuesta sin caché.
   res.setHeader('Cache-Control', 'no-store');
   res.status(200).json(out);
