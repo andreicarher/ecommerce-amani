@@ -2646,7 +2646,36 @@ async function fetchMetaDaily(since, until){
   }));
 }
 
+// Meta devuelve "An unknown error occurred" (código 1) cuando se piden demasiados anuncios x días en una sola
+// consulta (jun-hoy ya tarda >60 s). Se pide en tramos de 30 días, de 3 en 3, y se concatenan.
+function splitDateRange(since, until, days){
+  const out = [];
+  let cur = new Date(since + 'T00:00:00Z');
+  const end = new Date(until + 'T00:00:00Z');
+  while(cur <= end){
+    const stop = new Date(Math.min(cur.getTime() + (days-1)*86400000, end.getTime()));
+    out.push({ since: cur.toISOString().slice(0,10), until: stop.toISOString().slice(0,10) });
+    cur = new Date(stop.getTime() + 86400000);
+  }
+  return out;
+}
+
 async function fetchMetaAdLevelDaily(since, until){
+  const chunks = splitDateRange(since, until, 30);
+  const results = new Array(chunks.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(3, chunks.length) }, async () => {
+    while(true){
+      const i = next++;
+      if(i >= chunks.length) return;
+      results[i] = await fetchMetaAdLevelDailyChunk(chunks[i].since, chunks[i].until);
+    }
+  });
+  await Promise.all(workers);
+  return results.flat();
+}
+
+async function fetchMetaAdLevelDailyChunk(since, until){
   const params = new URLSearchParams();
   params.set('level', 'ad');
   params.set('time_range', JSON.stringify({ since, until }));
