@@ -1,91 +1,170 @@
 // api/meta-creatives.js
-// Trae imágenes de creativos frescas directo de Meta, usando el token del
-// usuario de sistema guardado en el servidor.
+// Resuelve la mejor imagen disponible de cada anuncio, directo de Meta, con el
+// token guardado en Vercel. Nunca lanza: si un paso falla, baja al siguiente.
 //
-// IMPORTANTE: el parámetro "ids" para pedir varios objetos de un jalón quedó
-// deprecado en v26.0+ de la Graph API ("The ids query parameter is deprecated
-// in v26.0+"). Por eso aquí se pide cada objeto individualmente (en paralelo,
-// no uno por uno) en vez de un solo request por lote.
+// Escalera (cada paso en su propio try/catch):
+//   A) 1 query POR anuncio (el parámetro ?ids= está deprecado en v26+) -> hash + URL directa
+//   B) /act_{cuenta}/adimages?hashes=[...] -> imagen ORIGINAL (1 llamada por lote y cuenta)
+//   C) solo anuncios sin resolver: thumbnail 600px del creative
+//   D) último recurso: thumbnail 64px (el que ya vino en el paso A)
+// Prioridad: adimages > creative-url > thumbnail-600 > thumbnail-64.
+// Las URLs de fbcdn van firmadas y caducan: no se guardan ni se cachean.
 //
-//   Paso 1: cada ad_id -> su creative_id      (N requests en paralelo)
-//   Paso 2: cada creative_id -> su imagen      (M requests en paralelo)
+// Respuesta: { ads: { [adId]: { imageUrl, thumbnailUrl, imageSource } },
+//              imageDebug: { errors: [...], tally: { fuente: n } } }
 
 const GRAPH_VERSION = 'v26.0';
+const BASE = `https://graph.facebook.com/${GRAPH_VERSION}`;
+const TIMEOUT_MS = 15000;
+const CONCURRENCY = 6;
+const HASH_CHUNK = 50;
 
-async function fetchOne(id, fields, token) {
-  const url = new URL(`https://graph.facebook.com/${GRAPH_VERSION}/${id}`);
-  url.searchParams.set('fields', fields);
+// Cuentas publicitarias: la principal y, si existe, la secundaria (mismo patrón que meta-insights.js).
+const AD_ACCOUNT_IDS = [
+  '1031679542630974',
+  ...(process.env.META_ACCOUNT_ID_2 ? [process.env.META_ACCOUNT_ID_2] : []),
+].map((id) => String(id).replace(/^act_/, ''));
+
+const FIELD_LADDER = [
+  'creative{id,image_url,image_hash,thumbnail_url,object_story_spec,asset_feed_spec}',
+  'creative{id,image_url,image_hash,thumbnail_url,object_story_spec}',
+  'creative{id,image_url,image_hash,thumbnail_url}',
+  'creative{id,thumbnail_url}',
+];
+
+async function graph(path, params, token) {
+  const url = new URL(`${BASE}/${path}`);
+  for (const [k, v] of Object.entries(params || {})) url.searchParams.set(k, v);
   url.searchParams.set('access_token', token);
-  const r = await fetch(url.toString());
-  const data = await r.json().catch(() => ({}));
-  return { ok: r.ok, data };
+  const res = await fetch(url.toString(), { cache: 'no-store', signal: AbortSignal.timeout(TIMEOUT_MS) });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || json.error) throw new Error((json.error && json.error.message) || `HTTP ${res.status}`);
+  return json;
+}
+
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (true) {
+      const i = next++;
+      if (i >= items.length) return;
+      try { out[i] = await fn(items[i], i); } catch (_) { out[i] = null; }
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+const first = (...vals) => vals.find((v) => typeof v === 'string' && v) || null;
+
+function extract(creative) {
+  const c = creative || {};
+  const oss = c.object_story_spec || {};
+  const link = oss.link_data || {};
+  const photo = oss.photo_data || {};
+  const video = oss.video_data || {};
+  const child = (link.child_attachments && link.child_attachments[0]) || {};
+  const afs = c.asset_feed_spec || {};
+  const afsImg = (afs.images && afs.images[0]) || {};
+  const afsVid = (afs.videos && afs.videos[0]) || {};
+  return {
+    creativeId: c.id || null,
+    hash: first(c.image_hash, link.image_hash, photo.image_hash, child.image_hash, afsImg.hash, video.image_hash),
+    directUrl: first(c.image_url, link.picture, photo.url, child.picture, afsImg.url, video.image_url, afsVid.thumbnail_url),
+    thumb64: first(c.thumbnail_url),
+  };
+}
+
+async function fetchAdCreative(adId, token, errors) {
+  for (const fields of FIELD_LADDER) {
+    try {
+      const json = await graph(adId, { fields }, token);
+      return extract(json.creative);
+    } catch (e) { errors.add(e.message); }
+  }
+  return null;
+}
+
+async function fetchAdImages(hashes, token, errors) {
+  const byHash = {};
+  if (!hashes.length) return byHash;
+  for (const acct of AD_ACCOUNT_IDS) {            // un hash solo existe en la cuenta que lo subió
+    for (let i = 0; i < hashes.length; i += HASH_CHUNK) {
+      const chunk = hashes.slice(i, i + HASH_CHUNK);
+      try {
+        const json = await graph(`act_${acct}/adimages`, {
+          hashes: JSON.stringify(chunk), fields: 'hash,url,permalink_url', limit: String(chunk.length),
+        }, token);
+        for (const img of json.data || []) {
+          const u = first(img.url, img.permalink_url);
+          if (img.hash && u && !byHash[img.hash]) byHash[img.hash] = u;
+        }
+      } catch (e) { errors.add(`act_${acct}: ${e.message}`); }
+    }
+  }
+  return byHash;
+}
+
+async function fetchThumb600(creativeId, token, errors) {
+  try {
+    const json = await graph(creativeId, { fields: 'thumbnail_url', thumbnail_width: '600', thumbnail_height: '600' }, token);
+    return first(json.thumbnail_url);
+  } catch (e) { errors.add(e.message); return null; }
+}
+
+async function resolveAdImages(adIds, token) {
+  const errors = new Set();
+  const ads = {};
+  const tally = {};
+  try {
+    const infos = await mapLimit(adIds, CONCURRENCY, (id) => fetchAdCreative(id, token, errors));
+    const infoByAd = {};
+    adIds.forEach((id, i) => { infoByAd[id] = infos[i] || {}; });
+
+    const hashes = [...new Set(Object.values(infoByAd).map((x) => x.hash).filter(Boolean))];
+    let byHash = {};
+    try { byHash = await fetchAdImages(hashes, token, errors); } catch (e) { errors.add(e.message); }
+
+    const pending = adIds.filter((id) => {
+      const x = infoByAd[id];
+      return !(x.hash && byHash[x.hash]) && !x.directUrl;
+    });
+    const thumbs600 = {};
+    await mapLimit(pending, CONCURRENCY, async (id) => {
+      const cid = infoByAd[id].creativeId;
+      if (cid) thumbs600[id] = await fetchThumb600(cid, token, errors);
+    });
+
+    for (const id of adIds) {
+      const x = infoByAd[id];
+      const orig = x.hash ? byHash[x.hash] : null;
+      let imageUrl = null, imageSource = 'none';
+      if (orig) { imageUrl = orig; imageSource = 'adimages'; }
+      else if (x.directUrl) { imageUrl = x.directUrl; imageSource = 'creative-url'; }
+      else if (thumbs600[id]) { imageUrl = thumbs600[id]; imageSource = 'thumbnail-600'; }
+      else if (x.thumb64) { imageUrl = x.thumb64; imageSource = 'thumbnail-64'; }
+      const thumbnailUrl = [x.directUrl, thumbs600[id], x.thumb64].find((u) => u && u !== imageUrl) || imageUrl;
+      ads[id] = { imageUrl, thumbnailUrl, imageSource };
+      tally[imageSource] = (tally[imageSource] || 0) + 1;
+    }
+  } catch (e) { errors.add(e.message); }
+  return { ads, imageDebug: { errors: [...errors], tally } };
 }
 
 module.exports = async (req, res) => {
   const TOKEN = process.env.META_ACCESS_TOKEN;
-
   if (!TOKEN) {
     res.status(500).json({ error: 'META_ACCESS_TOKEN no está configurado en las variables de entorno de Vercel.' });
     return;
   }
+  const adIds = [...new Set(String(req.query.ad_ids || '').split(',').map((s) => s.trim()).filter(Boolean))];
+  if (!adIds.length) { res.status(400).json({ error: 'Falta el parámetro ad_ids (lista separada por comas).' }); return; }
+  if (adIds.length > 50) { res.status(400).json({ error: 'Máximo 50 ad_ids por llamada.' }); return; }
+  if (!adIds.every((id) => /^\d+$/.test(id))) { res.status(400).json({ error: 'ad_ids debe ser una lista de IDs numéricos.' }); return; }
 
-  const idsParam = String(req.query.ad_ids || '');
-  const adIds = idsParam.split(',').map((s) => s.trim()).filter(Boolean);
-
-  if (!adIds.length) {
-    res.status(400).json({ error: 'Falta el parámetro ad_ids (lista separada por comas).' });
-    return;
-  }
-  if (adIds.length > 50) {
-    res.status(400).json({ error: 'Máximo 50 ad_ids por llamada.' });
-    return;
-  }
-  if (!adIds.every((id) => /^\d+$/.test(id))) {
-    res.status(400).json({ error: 'ad_ids debe ser una lista de IDs numéricos.' });
-    return;
-  }
-
-  try {
-    // Paso 1: cada ad individualmente -> su creative_id
-    const step1 = await Promise.all(adIds.map((id) => fetchOne(id, 'creative', TOKEN)));
-
-    const firstRealError = step1.find((r) => !r.ok && r.data && r.data.error);
-    const adToCreativeId = {};
-    adIds.forEach((adId, i) => {
-      const r = step1[i];
-      if (r.ok && r.data && r.data.creative && r.data.creative.id) {
-        adToCreativeId[adId] = r.data.creative.id;
-      }
-    });
-
-    const creativeIds = [...new Set(Object.values(adToCreativeId))];
-    if (!creativeIds.length) {
-      // Ningún ad tenía creative asociado. Si además el primer error real
-      // existe, lo mandamos para poder diagnosticar (permisos, etc.).
-      if (firstRealError) {
-        res.status(400).json({ error: firstRealError.data.error.message, step: 1 });
-        return;
-      }
-      res.status(200).json({});
-      return;
-    }
-
-    // Paso 2: cada creative individualmente -> sus campos de imagen
-    const step2 = await Promise.all(creativeIds.map((id) => fetchOne(id, 'thumbnail_url,image_url,body,title', TOKEN)));
-    const creativeData = {};
-    creativeIds.forEach((cid, i) => {
-      const r = step2[i];
-      if (r.ok && r.data && !r.data.error) creativeData[cid] = r.data;
-    });
-
-    const result = {};
-    Object.entries(adToCreativeId).forEach(([adId, creativeId]) => {
-      if (creativeData[creativeId]) result[adId] = { creative: creativeData[creativeId] };
-    });
-
-    res.setHeader('Cache-Control', 's-maxage=1800, stale-while-revalidate=3600');
-    res.status(200).json(result);
-  } catch (err) {
-    res.status(500).json({ error: 'Error llamando a la Graph API de Meta: ' + err.message });
-  }
+  const out = await resolveAdImages(adIds, TOKEN);
+  // Las URLs de fbcdn caducan: respuesta sin caché.
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(200).json(out);
 };
